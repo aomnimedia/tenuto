@@ -392,6 +392,92 @@ class TenutoCLITest(unittest.TestCase):
         self.assertEqual(res_json["checkpoint"]["actor"], "qa-agent")
         self.assertEqual(res_json["latest_memories"][0]["actor"], "qa-agent")
 
+    def test_compact_startup_full_flag_aged_daily_and_startup_byte_budget(self) -> None:
+        import sqlite3
+
+        self.assertEqual(self.run_cli(["init"]).returncode, 0)
+        self.assertEqual(
+            self.run_cli(["state", "Ready.", "--active", "INQUIRY (ask user)"], prog="remember").returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                [
+                    "durable-save", "p1", "Practice 1", "Keep outputs compact.",
+                    "--kind", "behavior", "--application", "APP_META_TOKEN", "--success", "SUCCESS_META_TOKEN",
+                ],
+                prog="remember",
+            ).returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_cli(
+                ["daily", "Recent Daily", "RECENT_DAILY_BODY_TOKEN", "--category", "significant_learning"],
+                prog="remember",
+            ).returncode,
+            0,
+        )
+
+        # Default compact startup omits Application/Success metadata but renders recent (<24h) daily body.
+        compact = self.run_cli(["startup"], prog="remember")
+        self.assertEqual(compact.returncode, 0, compact.stderr)
+        self.assertIn("Keep outputs compact.", compact.stdout)
+        self.assertNotIn("APP_META_TOKEN", compact.stdout)
+        self.assertNotIn("SUCCESS_META_TOKEN", compact.stdout)
+        self.assertIn("RECENT_DAILY_BODY_TOKEN", compact.stdout)
+
+        # --full includes Application/Success metadata unconditionally.
+        verbose = self.run_cli(["startup", "--full"], prog="remember")
+        self.assertEqual(verbose.returncode, 0, verbose.stderr)
+        self.assertIn("APP_META_TOKEN", verbose.stdout)
+        self.assertIn("SUCCESS_META_TOKEN", verbose.stdout)
+
+        # Aged daily memory (>24h old) collapses to a 1-line pointer on default startup,
+        # while --full and --json preserve the complete body.
+        conn = sqlite3.connect(self.agent_home / "agent.db")
+        try:
+            conn.execute("UPDATE daily_memory SET created_at='2020-01-01 00:00:00' WHERE id=1")
+            conn.commit()
+        finally:
+            conn.close()
+
+        compact_aged = self.run_cli(["startup"], prog="remember")
+        self.assertEqual(compact_aged.returncode, 0)
+        self.assertNotIn("RECENT_DAILY_BODY_TOKEN", compact_aged.stdout)
+        self.assertIn("Recent Daily", compact_aged.stdout)
+        self.assertIn("remember fetch --limit 1", compact_aged.stdout)
+
+        full_aged = self.run_cli(["startup", "--full"], prog="remember")
+        self.assertIn("RECENT_DAILY_BODY_TOKEN", full_aged.stdout)
+
+        json_aged = json.loads(self.run_cli(["startup", "--json"], prog="remember").stdout)
+        self.assertEqual(json_aged["latest_daily_memory"]["body"], "RECENT_DAILY_BODY_TOKEN")
+        self.assertEqual(json_aged["durable_memory"][0]["application_context"], "APP_META_TOKEN")
+
+        # review reports exact startup_bytes under budget when lean, and warns when >10240 bytes.
+        rev_ok = json.loads(self.run_cli(["review", "--json"], prog="remember").stdout)
+        self.assertEqual(rev_ok["counts"]["startup_byte_budget"], 10240)
+        self.assertGreater(rev_ok["counts"]["startup_bytes"], 0)
+        self.assertLessEqual(rev_ok["counts"]["startup_bytes"], 10240)
+        self.assertFalse(any("Startup output is" in a for a in rev_ok["advisories"]))
+
+        for idx in range(1, 7):
+            self.assertEqual(
+                self.run_cli(
+                    [
+                        "durable-save", f"big-{idx}", f"Big {idx}", "x" * 2000,
+                        "--kind", "behavior", "--application", "Always", "--success", "Tested",
+                    ],
+                    prog="remember",
+                ).returncode,
+                0,
+            )
+        rev_big = json.loads(self.run_cli(["review", "--json"], prog="remember").stdout)
+        self.assertGreater(rev_big["counts"]["startup_bytes"], 10240)
+        self.assertTrue(any("Startup output is" in a for a in rev_big["advisories"]))
+        rev_txt = self.run_cli(["review"], prog="remember")
+        self.assertIn("Startup output size:", rev_txt.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

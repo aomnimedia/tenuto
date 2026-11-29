@@ -6,9 +6,13 @@ import hashlib
 import json
 import os
 import sqlite3
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
+
+STARTUP_BYTE_BUDGET = 10240
+DAILY_RECENT_HOURS = 24
 
 from .templates import (
     INTEGRATION_AGENTS_SNIPPET,
@@ -455,9 +459,162 @@ def load_project_resume(project_db: Path, project_key: str) -> dict[str, Any]:
     }
 
 
+def _section_header(lines: list[str], label: str) -> None:
+    lines.append(label)
+    lines.append("-" * len(label))
+
+
+def _is_recent_timestamp(ts_str: str | None, hours: int = DAILY_RECENT_HOURS) -> bool:
+    if not ts_str:
+        return False
+    text = str(ts_str).strip().replace("T", " ")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(text[:19] if ":" in fmt else text[:10], fmt)
+            return (datetime.now() - dt) <= timedelta(hours=hours)
+        except ValueError:
+            continue
+    return False
+
+
+def format_agent_orientation(
+    data: dict[str, Any] | None,
+    gaps: dict[str, Any],
+    verified: list[dict[str, str]] | None = None,
+    missing_docs: list[dict[str, str]] | None = None,
+    include_constitution: bool = False,
+    full: bool = False,
+) -> str:
+    gaps = dict(gaps)
+    gaps["missing_governing_docs"] = [d["key"] for d in (missing_docs or [])]
+    lines: list[str] = []
+
+    if verified is not None:
+        for d in verified:
+            lines.append(f"VERIFIED {d['path']} sha256={d['sha256']}")
+        for d in (missing_docs or []):
+            lines.append(f"MISSING  {d['path']}")
+        lines.append("")
+
+    if include_constitution and verified:
+        for d in verified:
+            if d["key"] == "constitution":
+                _section_header(lines, "WORKING CONSTITUTION")
+                lines.append(d["text"])
+                lines.append("")
+
+    active_gaps = [k for k, v in gaps.items() if v]
+    _section_header(lines, "CONTINUITY GAPS")
+    if active_gaps:
+        for g in active_gaps:
+            lines.append(f"  - {g}: {gaps[g]}")
+    else:
+        lines.append("None (all anchors present; project pointer at INQUIRY).")
+    lines.append("")
+
+    if data is None:
+        lines.append("Agent database not initialized. Run: tenuto init")
+        return "\n".join(lines)
+
+    _section_header(lines, "CURRENT STATE")
+    cs = data["current_state"]
+    if cs:
+        lines.append(f"Updated: {cs['created_at']}")
+        lines.append(cs["status_text"])
+        if cs.get("active_work"):
+            lines.append(f"Active work: {cs['active_work']}")
+        if cs.get("posture"):
+            lines.append(f"Posture: {cs['posture']}")
+    else:
+        lines.append("No current state set.")
+    lines.append("")
+
+    _section_header(lines, "DURABLE MEMORY")
+    if data["durable_memory"]:
+        for item in data["durable_memory"]:
+            lines.append(f"{item['memory_key']} [{item['kind']}] {item['title']}")
+            lines.append(item["content"])
+            if full:
+                if item.get("application_context"):
+                    lines.append(f"Application: {item['application_context']}")
+                if item.get("success_signal"):
+                    lines.append(f"Success signal: {item['success_signal']}")
+            lines.append("")
+    else:
+        lines.append("No active durable memories.")
+        lines.append("")
+
+    _section_header(lines, "REFERENCES")
+    if data["references"]:
+        for ref in data["references"]:
+            lines.append(f"{ref['reference_key']} [{ref['kind']}] {ref['label']}")
+            lines.append(f"Location: {ref['location']}")
+            lines.append(f"Relevance: {ref['relevance']}")
+            if full:
+                if ref.get("revision"):
+                    lines.append(f"Revision: {ref['revision']}")
+                if ref.get("last_verified_at"):
+                    lines.append(f"Verified: {ref['last_verified_at']}")
+            lines.append("")
+    else:
+        lines.append("No active references.")
+        lines.append("")
+
+    _section_header(lines, "OPEN COLLABORATION PROPOSALS / QUESTIONS")
+    if data["open_proposals"]:
+        for p in data["open_proposals"]:
+            lines.append(f"#{p['id']} [{p['status']}] {p['proposal']}")
+            if p.get("context"):
+                lines.append(f"Context: {p['context']}")
+            lines.append("")
+    else:
+        lines.append("No open collaboration proposals.")
+        lines.append("")
+
+    _section_header(lines, "LATEST DAILY MEMORY")
+    dm = data["latest_daily_memory"]
+    if dm:
+        if full or _is_recent_timestamp(dm.get("created_at")):
+            lines.append(f"Updated: {dm['created_at']} (#{dm['id']})")
+            lines.append(f"Category: {dm['category']}  Tags: {dm.get('tags') or 'none'}")
+            lines.append(f"Title: {dm['title']}")
+            lines.append(dm["body"])
+        else:
+            date_part = str(dm.get("created_at") or dm.get("entry_date") or "")[:10]
+            cat = dm.get("category") or "general"
+            lines.append(
+                f"#{dm['id']} [{date_part} | {cat}] {dm['title']}  "
+                f"(use 'remember fetch --limit 1' for full body)"
+            )
+    else:
+        lines.append("No daily memory entry.")
+    lines.append("")
+
+    _section_header(lines, "CHECKPOINT")
+    cp = data["checkpoint"]
+    if cp:
+        lines.append(f"Updated: {cp['created_at']} (#{cp['id']})")
+        lines.append(f"Summary: {cp['summary']}")
+        if cp.get("next_objectives"):
+            lines.append(f"Next: {cp['next_objectives']}")
+    else:
+        lines.append("No checkpoints.")
+
+    return "\n".join(lines)
+
+
 def compute_review(agent_home: Path, project_db: Path | None = None) -> dict[str, Any]:
     verified, missing = verify_governing_docs(agent_home)
     data, gaps = load_agent_orientation(agent_home)
+    startup_text = format_agent_orientation(
+        data,
+        gaps,
+        verified=verified,
+        missing_docs=missing,
+        include_constitution=True,
+        full=False,
+    )
+    startup_bytes = len(startup_text.encode("utf-8"))
     advisories: list[str] = []
 
     if missing:
@@ -480,6 +637,11 @@ def compute_review(agent_home: Path, project_db: Path | None = None) -> dict[str
         if len(data["durable_memory"]) > 12:
             advisories.append(
                 f"{len(data['durable_memory'])} active durable memories; consider retiring stale items."
+            )
+        if startup_bytes > STARTUP_BYTE_BUDGET:
+            advisories.append(
+                f"Startup output is {startup_bytes} bytes (>{STARTUP_BYTE_BUDGET}); "
+                f"consolidate overlapping durable memories to prevent tool-output truncation."
             )
         for item in data["durable_memory"]:
             if not item.get("application_context") or not item.get("success_signal"):
@@ -511,6 +673,8 @@ def compute_review(agent_home: Path, project_db: Path | None = None) -> dict[str
             "durable_memory": len(data["durable_memory"]) if data else 0,
             "references": len(data["references"]) if data else 0,
             "open_proposals": len(data["open_proposals"]) if data else 0,
+            "startup_bytes": startup_bytes,
+            "startup_byte_budget": STARTUP_BYTE_BUDGET,
             "project_db_present": project_db_present,
             "projects": project_count,
         },

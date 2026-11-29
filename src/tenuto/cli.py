@@ -20,6 +20,7 @@ from .db import (
     compute_review,
     connect_ro,
     connect_rw,
+    format_agent_orientation,
     init_agent_home,
     init_project_store,
     load_agent_orientation,
@@ -67,8 +68,8 @@ HELP (never touches any database):
 
 BOOTSTRAP & ORIENTATION (plain text default; pass --json for machine output):
   {prog} init [--agent-only | --project-only] [--agent-home DIR] [--project-db PATH]
-  {prog} startup [--project KEY] [--json]
-  {prog} fetchstate [--json]
+  {prog} startup [--project KEY] [--full] [--json]
+  {prog} fetchstate [--full] [--json]
   {prog} review [--json]
 
 AGENT CONTINUITY (private ~/.tenuto/agent.db — primary verb: `remember`):
@@ -116,22 +117,24 @@ COMMAND_HELP = {
         "Example: tenuto init"
     ),
     "startup": (
-        "Usage: remember startup [--project KEY] [--json]\n"
+        "Usage: remember startup [--project KEY] [--full] [--json]\n"
         "Verify governing docs by SHA-256, echo the 5-Principle Working Constitution, check\n"
-        "explicit continuity gaps, and read private agent orientation read-only.\n"
+        "explicit continuity gaps, and read compact private agent orientation read-only.\n"
+        "Pass --full to include durable application/success metadata and aged daily bodies.\n"
         "If --project KEY is passed, also displays that project's Resume View read-only without\n"
         "storing the project key in shared agent state.\n"
         "Example: remember startup --project myapp"
     ),
     "fetchstate": (
-        "Usage: remember fetchstate [--json]\n"
+        "Usage: remember fetchstate [--full] [--json]\n"
         "Read private agent orientation and explicit gaps without repeating SHA-256 doc headers.\n"
+        "Pass --full for verbose durable metadata and aged daily bodies.\n"
         "Example: remember fetchstate --json"
     ),
     "review": (
         "Usage: remember review [--json]\n"
         "Run a 2-minute separation hygiene check across governing docs, agent Current State,\n"
-        "durable memories, references, open proposals, and project DB presence.\n"
+        "durable memories, references, open proposals, startup byte budget, and project DB presence.\n"
         "Example: remember review"
     ),
     "state": (
@@ -288,6 +291,7 @@ def _render_agent_orientation(
     project_resume: dict[str, Any] | None = None,
     as_json: bool = False,
     include_constitution: bool = False,
+    full: bool = False,
 ) -> None:
     gaps = dict(gaps)
     gaps["missing_governing_docs"] = [d["key"] for d in (missing_docs or [])]
@@ -305,106 +309,16 @@ def _render_agent_orientation(
         print(json.dumps(payload, indent=2))
         return
 
-    if verified is not None:
-        for d in verified:
-            print(f"VERIFIED {d['path']} sha256={d['sha256']}")
-        for d in (missing_docs or []):
-            print(f"MISSING  {d['path']}")
-        print()
-
-    if include_constitution and verified:
-        for d in verified:
-            if d["key"] == "constitution":
-                _header("WORKING CONSTITUTION")
-                print(d["text"])
-                print()
-
-    active_gaps = [k for k, v in gaps.items() if v]
-    _header("CONTINUITY GAPS")
-    if active_gaps:
-        for g in active_gaps:
-            print(f"  - {g}: {gaps[g]}")
-    else:
-        print("None (all anchors present; project pointer at INQUIRY).")
-    print()
-
-    if data is None:
-        print("Agent database not initialized. Run: tenuto init")
-        return
-
-    _header("CURRENT STATE")
-    cs = data["current_state"]
-    if cs:
-        print(f"Updated: {cs['created_at']}")
-        print(cs["status_text"])
-        if cs.get("active_work"):
-            print(f"Active work: {cs['active_work']}")
-        if cs.get("posture"):
-            print(f"Posture: {cs['posture']}")
-    else:
-        print("No current state set.")
-    print()
-
-    _header("DURABLE MEMORY")
-    if data["durable_memory"]:
-        for item in data["durable_memory"]:
-            print(f"{item['memory_key']} [{item['kind']}] {item['title']}")
-            print(item["content"])
-            if item.get("application_context"):
-                print(f"Application: {item['application_context']}")
-            if item.get("success_signal"):
-                print(f"Success signal: {item['success_signal']}")
-            print()
-    else:
-        print("No active durable memories.")
-        print()
-
-    _header("REFERENCES")
-    if data["references"]:
-        for ref in data["references"]:
-            print(f"{ref['reference_key']} [{ref['kind']}] {ref['label']}")
-            print(f"Location: {ref['location']}")
-            print(f"Relevance: {ref['relevance']}")
-            if ref.get("revision"):
-                print(f"Revision: {ref['revision']}")
-            if ref.get("last_verified_at"):
-                print(f"Verified: {ref['last_verified_at']}")
-            print()
-    else:
-        print("No active references.")
-        print()
-
-    _header("OPEN COLLABORATION PROPOSALS / QUESTIONS")
-    if data["open_proposals"]:
-        for p in data["open_proposals"]:
-            print(f"#{p['id']} [{p['status']}] {p['proposal']}")
-            if p.get("context"):
-                print(f"Context: {p['context']}")
-            print()
-    else:
-        print("No open collaboration proposals.")
-        print()
-
-    _header("LATEST DAILY MEMORY")
-    dm = data["latest_daily_memory"]
-    if dm:
-        print(f"Updated: {dm['created_at']} (#{dm['id']})")
-        print(f"Category: {dm['category']}  Tags: {dm.get('tags') or 'none'}")
-        print(f"Title: {dm['title']}")
-        print(dm["body"])
-    else:
-        print("No daily memory entry.")
-    print()
-
-    _header("CHECKPOINT")
-    cp = data["checkpoint"]
-    if cp:
-        print(f"Updated: {cp['created_at']} (#{cp['id']})")
-        print(f"Summary: {cp['summary']}")
-        if cp.get("next_objectives"):
-            print(f"Next: {cp['next_objectives']}")
-    else:
-        print("No checkpoints.")
+    print(
+        format_agent_orientation(
+            data,
+            gaps,
+            verified=verified,
+            missing_docs=missing_docs,
+            include_constitution=include_constitution,
+            full=full,
+        )
+    )
 
     if project_resume is not None:
         print()
@@ -454,11 +368,15 @@ def cmd_init(args: list[str]) -> None:
 
 def cmd_startup(args: list[str], include_constitution: bool = True) -> None:
     as_json = False
+    full = False
     project_key = None
     i = 0
     while i < len(args):
         if args[i] == "--json":
             as_json = True
+            i += 1
+        elif args[i] == "--full":
+            full = True
             i += 1
         elif args[i] == "--project" and i + 1 < len(args):
             project_key = args[i + 1]
@@ -480,6 +398,7 @@ def cmd_startup(args: list[str], include_constitution: bool = True) -> None:
         project_resume=proj_resume,
         as_json=as_json,
         include_constitution=include_constitution,
+        full=full,
     )
 
 
@@ -503,6 +422,7 @@ def cmd_review(args: list[str]) -> None:
     print(f"Active Durable Memories:  {c['durable_memory']}")
     print(f"Active References:        {c['references']}")
     print(f"Open Proposals/Questions: {c['open_proposals']}")
+    print(f"Startup output size:      {c['startup_bytes']} bytes (budget: {c['startup_byte_budget']} bytes)")
     print(f"Project DB present:       {'yes' if c['project_db_present'] else 'no'} ({c['projects']} projects)")
     print()
     _header("ADVISORIES")
